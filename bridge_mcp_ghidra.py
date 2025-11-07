@@ -287,6 +287,47 @@ def list_strings(offset: int = 0, limit: int = 2000, filter: str = None) -> list
         params["filter"] = filter
     return safe_get("strings", params)
 
+@mcp.tool()
+def list_project_programs(offset: int = 0, limit: int = 100) -> list:
+    """
+    List all programs (binaries) in the current Ghidra project.
+    
+    Args:
+        offset: Pagination offset (default: 0)
+        limit: Maximum number of programs to return (default: 100)
+        
+    Returns:
+        List of program paths in the project
+    """
+    return safe_get("list_project_programs", {"offset": offset, "limit": limit})
+
+@mcp.tool()
+def load_program(program_path: str) -> str:
+    """
+    Load a program from the project and make it the active program.
+    
+    Args:
+        program_path: Path to the program in the project (e.g., "/my_binary")
+        
+    Returns:
+        Success or error message
+    """
+    return safe_post("load_program", {"program_path": program_path})
+
+@mcp.tool()
+def import_program(file_path: str) -> str:
+    """
+    Import a binary file from the filesystem into the current Ghidra project.
+    The file will be automatically analyzed after import.
+    
+    Args:
+        file_path: Absolute path to the binary file to import
+        
+    Returns:
+        Success message with imported program details or error message
+    """
+    return safe_post("import_program", {"file_path": file_path})
+
 def main():
     parser = argparse.ArgumentParser(description="MCP server for Ghidra")
     parser.add_argument("--ghidra-server", type=str, default=DEFAULT_GHIDRA_SERVER,

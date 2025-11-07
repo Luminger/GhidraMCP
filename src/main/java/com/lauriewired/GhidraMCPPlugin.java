@@ -44,6 +44,14 @@ import ghidra.program.model.listing.Variable;
 import ghidra.app.decompiler.component.DecompilerUtils;
 import ghidra.app.decompiler.ClangToken;
 import ghidra.framework.options.Options;
+import ghidra.framework.model.Project;
+import ghidra.framework.model.ProjectData;
+import ghidra.framework.model.DomainFile;
+import ghidra.framework.model.DomainFolder;
+import ghidra.app.util.importer.AutoImporter;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.app.util.opinion.LoadResults;
+import ghidra.app.util.opinion.Loaded;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -339,6 +347,27 @@ public class GhidraMCPPlugin extends Plugin {
             int limit = parseIntOrDefault(qparams.get("limit"), 100);
             String filter = qparams.get("filter");
             sendResponse(exchange, listDefinedStrings(offset, limit, filter));
+        });
+
+        server.createContext("/list_project_programs", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            int offset = parseIntOrDefault(qparams.get("offset"), 0);
+            int limit = parseIntOrDefault(qparams.get("limit"), 100);
+            sendResponse(exchange, listProjectPrograms(offset, limit));
+        });
+
+        server.createContext("/load_program", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String programPath = params.get("program_path");
+            boolean success = loadProgram(programPath);
+            sendResponse(exchange, success ? "Program loaded successfully: " + programPath : "Failed to load program: " + programPath);
+        });
+
+        server.createContext("/import_program", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String filePath = params.get("file_path");
+            String result = importProgram(filePath);
+            sendResponse(exchange, result);
         });
 
         server.setExecutor(null);
@@ -1411,6 +1440,227 @@ public class GhidraMCPPlugin extends Plugin {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * List all programs in the current Ghidra project
+     */
+    private String listProjectPrograms(int offset, int limit) {
+        try {
+            Project project = tool.getProject();
+            if (project == null) {
+                return "No project is open";
+            }
+
+            ProjectData projectData = project.getProjectData();
+            if (projectData == null) {
+                return "No project data available";
+            }
+
+            List<String> programPaths = new ArrayList<>();
+            DomainFolder rootFolder = projectData.getRootFolder();
+            collectProgramFiles(rootFolder, "/", programPaths);
+
+            if (programPaths.isEmpty()) {
+                return "No programs found in project";
+            }
+
+            return paginateList(programPaths, offset, limit);
+        } catch (Exception e) {
+            return "Error listing project programs: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Recursively collect all program files from a domain folder
+     */
+    private void collectProgramFiles(DomainFolder folder, String currentPath, List<String> programPaths) {
+        try {
+            // Get all files in current folder
+            DomainFile[] files = folder.getFiles();
+            for (DomainFile file : files) {
+                if (file.getContentType().equals("Program")) {
+                    String fullPath = currentPath + file.getName();
+                    programPaths.add(fullPath);
+                }
+            }
+
+            // Recursively process subfolders
+            DomainFolder[] subfolders = folder.getFolders();
+            for (DomainFolder subfolder : subfolders) {
+                String subPath = currentPath + subfolder.getName() + "/";
+                collectProgramFiles(subfolder, subPath, programPaths);
+            }
+        } catch (Exception e) {
+            Msg.error(this, "Error collecting program files from folder: " + currentPath, e);
+        }
+    }
+
+    /**
+     * Load a program from the project and make it the active program
+     */
+    private boolean loadProgram(String programPath) {
+        if (programPath == null || programPath.isEmpty()) {
+            Msg.error(this, "Program path is required");
+            return false;
+        }
+
+        try {
+            Project project = tool.getProject();
+            if (project == null) {
+                Msg.error(this, "No project is open");
+                return false;
+            }
+
+            ProjectData projectData = project.getProjectData();
+            if (projectData == null) {
+                Msg.error(this, "No project data available");
+                return false;
+            }
+
+            // Find the domain file
+            DomainFile domainFile = projectData.getFile(programPath);
+            if (domainFile == null) {
+                Msg.error(this, "Program not found in project: " + programPath);
+                return false;
+            }
+
+            // Get the program manager service
+            ProgramManager programManager = tool.getService(ProgramManager.class);
+            if (programManager == null) {
+                Msg.error(this, "Program manager service not available");
+                return false;
+            }
+
+            // Open the program on the Swing thread
+            AtomicBoolean success = new AtomicBoolean(false);
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    try {
+                        Program program = (Program) domainFile.getDomainObject(this, false, false, new ConsoleTaskMonitor());
+                        if (program != null) {
+                            programManager.openProgram(program);
+                            success.set(true);
+                            Msg.info(this, "Successfully loaded program: " + programPath);
+                        } else {
+                            Msg.error(this, "Failed to get domain object for: " + programPath);
+                        }
+                    } catch (Exception e) {
+                        Msg.error(this, "Error opening program: " + programPath, e);
+                    }
+                });
+            } catch (InterruptedException | InvocationTargetException e) {
+                Msg.error(this, "Failed to load program on Swing thread", e);
+                return false;
+            }
+
+            return success.get();
+        } catch (Exception e) {
+            Msg.error(this, "Error loading program: " + programPath, e);
+            return false;
+        }
+    }
+
+    /**
+     * Import a binary file into the current project with auto-analysis
+     */
+    private String importProgram(String filePath) {
+        if (filePath == null || filePath.isEmpty()) {
+            return "Error: File path is required";
+        }
+
+        try {
+            Project project = tool.getProject();
+            if (project == null) {
+                return "Error: No project is open";
+            }
+
+            ProjectData projectData = project.getProjectData();
+            if (projectData == null) {
+                return "Error: No project data available";
+            }
+
+            java.io.File file = new java.io.File(filePath);
+            if (!file.exists()) {
+                return "Error: File not found: " + filePath;
+            }
+
+            if (!file.canRead()) {
+                return "Error: Cannot read file: " + filePath;
+            }
+
+            // Import on Swing thread
+            final StringBuilder result = new StringBuilder();
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    try {
+                        MessageLog messageLog = new MessageLog();
+                        
+                        // Use AutoImporter to import the file with analysis
+                        // projectFolderPath of "/" means root folder
+                        LoadResults<Program> loadResults = AutoImporter.importByUsingBestGuess(
+                            file,
+                            project,
+                            "/",  // Import to root folder
+                            this,
+                            messageLog,
+                            new ConsoleTaskMonitor()
+                        );
+
+                        if (loadResults != null && loadResults.size() > 0) {
+                            result.append("Successfully imported ").append(loadResults.size()).append(" file(s):\n");
+                            
+                            // Save the imported programs to the project
+                            loadResults.save(project, this, messageLog, new ConsoleTaskMonitor());
+                            
+                            // List all imported programs
+                            for (Loaded<Program> loaded : loadResults) {
+                                Program program = loaded.getDomainObject();
+                                if (program != null) {
+                                    result.append("  - ").append(program.getName())
+                                          .append(" at ").append(loaded.getProjectFolderPath()).append("\n");
+                                }
+                            }
+                            
+                            // Optionally open the first imported program
+                            if (loadResults.size() == 1) {
+                                Loaded<Program> loaded = loadResults.getPrimary();
+                                Program program = loaded.getDomainObject();
+                                ProgramManager programManager = tool.getService(ProgramManager.class);
+                                if (programManager != null && program != null) {
+                                    try {
+                                        programManager.openProgram(program);
+                                        result.append("\nProgram opened and ready for analysis.");
+                                    } catch (Exception e) {
+                                        result.append("\nWarning: Could not open imported program: ").append(e.getMessage());
+                                    }
+                                }
+                            }
+                            
+                            // Release the loaded programs
+                            loadResults.release(this);
+                        } else {
+                            result.append("Error: Import failed - no files were imported");
+                        }
+
+                        // Add any messages from the import process
+                        if (messageLog.hasMessages()) {
+                            result.append("\n\nImport log:\n");
+                            result.append(messageLog.toString());
+                        }
+                    } catch (Exception e) {
+                        result.append("Error during import: ").append(e.getMessage());
+                        Msg.error(this, "Error importing file: " + filePath, e);
+                    }
+                });
+            } catch (InterruptedException | InvocationTargetException e) {
+                return "Error: Failed to import on Swing thread: " + e.getMessage();
+            }
+
+            return result.toString();
+        } catch (Exception e) {
+            return "Error importing program: " + e.getMessage();
+        }
     }
 
     /**
